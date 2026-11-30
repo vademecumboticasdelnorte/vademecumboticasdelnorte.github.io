@@ -1,0 +1,8 @@
+.env*
+data/
+supabase/
+*.sql
+*.dump
+*.backup
+*.json
+img/[0-9]*
