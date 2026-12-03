@@ -1,7 +1,11 @@
 import {PASSWORD_POLICY_MESSAGE} from './password-policy.js';
 // Transporte público LOCAL. Ninguna clave administrativa ni reintento de escrituras.
 let sessionProvider = async () => null;
-export const setUsersSessionProvider = (provider) => { sessionProvider = provider; };
+let sessionEpoch=0;
+const pendingReads=new Map();
+export function clearSessionRequests(){sessionEpoch++;for(const entry of pendingReads.values())entry.controller.abort();pendingReads.clear();}
+export const setUsersSessionProvider = (provider) => { clearSessionRequests();sessionProvider = provider; };
+function denied(error,epoch){if(epoch===sessionEpoch&&[401,403].includes(error.status)&&globalThis.window?.dispatchEvent){window.dispatchEvent(new CustomEvent('vbn-authorization-denied',{detail:{status:error.status,code:error.code}}));}}
 export class UsersApiError extends Error {
   constructor(code, status = 0) { super(code); this.code = code; this.status = status; }
 }
@@ -12,6 +16,7 @@ export function localConfig() {
   return config;
 }
 async function send(path, body, { authenticated = false, token, method = 'POST' } = {}) {
+  const epoch=sessionEpoch;
   const config = localConfig();
   if (authenticated && !token) token = await sessionProvider();
   if (authenticated && !token) throw new UsersApiError('UNAUTHENTICATED', 401);
@@ -24,7 +29,8 @@ async function send(path, body, { authenticated = false, token, method = 'POST' 
   } catch { throw new UsersApiError('RESULT_NOT_CONFIRMED'); }
   let data;
   try { data = await response.json(); } catch { throw new UsersApiError('RESULT_NOT_CONFIRMED'); }
-  if (!response.ok) throw new UsersApiError(typeof data?.error === 'string' ? data.error : 'BACKEND_UNAVAILABLE', response.status);
+  if(epoch!==sessionEpoch)throw new UsersApiError('STALE_REQUEST');
+  if (!response.ok){const error=new UsersApiError(typeof data?.error === 'string' ? data.error : 'BACKEND_UNAVAILABLE', response.status);if(authenticated)denied(error,epoch);throw error;}
   return data;
 }
 const actions = { admin: ['create','list','edit','block','reactivate','reset','reconcile','permissions_get','permissions_save'],
@@ -45,8 +51,15 @@ export async function activeBranches() {
 export async function localCatalogRequest(path,{image=false,publicRequest=false,method='GET',body,headers:extra={},timeout=30000}={}) {
   if(!/^\/api\/(permisos(?:\/estado)?|catalogo(?:\/(?:estado|gestion|acciones\/(?:create|edit|deactivate|reactivate|lab_create|photo_unlink|operation)))?|laboratorios|productos\/\d{8}|fotos\/\d{8})(?:\?scope=manage)?$/.test(path)||!['GET','POST'].includes(method))throw new UsersApiError('INVALID_ACTION');
   if(Object.keys(extra).some(key=>!['Content-Type','x-vbn-filename','x-vbn-request','x-vbn-revision','x-vbn-replace'].includes(key)))throw new UsersApiError('INVALID_ACTION');
+  const epoch=sessionEpoch;
   const token=publicRequest?null:await sessionProvider();
+  if(epoch!==sessionEpoch)throw new UsersApiError('STALE_REQUEST');
   if(!publicRequest&&!token)throw new UsersApiError('UNAUTHENTICATED',401);
+  const key=method==='GET'?JSON.stringify([token,path,image]):null;
+  if(key&&pendingReads.has(key))return pendingReads.get(key).promise;
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),timeout);
+  const task=(async()=>{
   let response;
   const binary=typeof Blob!=='undefined'&&body instanceof Blob;
   const headers={...(body!==undefined&&!binary?{'Content-Type':'application/json'}:{}),...extra,...(token?{Authorization:'Bearer '+token}:{})};
@@ -69,13 +82,19 @@ export async function localCatalogRequest(path,{image=false,publicRequest=false,
       else route=u.pathname.split('/').at(-1);
       target=config.functionsUrl+'/productos-catalogo/'+route+u.search;
     }
-    response=await fetch(target,{method:actualMethod,headers,body:actualBody===undefined?undefined:binary?actualBody:JSON.stringify(actualBody),redirect:'error',cache:'no-store',signal:AbortSignal.timeout(timeout)});
+    response=await fetch(target,{method:actualMethod,headers,body:actualBody===undefined?undefined:binary?actualBody:JSON.stringify(actualBody),redirect:'error',cache:'no-store',signal:controller.signal});
   }
-  catch{throw new UsersApiError(method==='POST'?'RESULT_NOT_CONFIRMED':'PERMISSIONS_UNAVAILABLE');}
+  catch{throw new UsersApiError(epoch!==sessionEpoch?'STALE_REQUEST':method==='POST'?'RESULT_NOT_CONFIRMED':'PERMISSIONS_UNAVAILABLE');}
+  if(epoch!==sessionEpoch)throw new UsersApiError('STALE_REQUEST');
   if(publicRequest&&response.status===404)throw new UsersApiError('PERMISSIONS_UNAVAILABLE',503); // Servidor anterior mientras el paquete espera autorizacion.
-  if(!response.ok){let data;try{data=await response.json();}catch{}throw new UsersApiError(data?.error||'PERMISSIONS_UNAVAILABLE',response.status);}
-  if(image)return response.blob();
-  try{return await response.json();}catch{throw new UsersApiError(method==='POST'?'RESULT_NOT_CONFIRMED':'PERMISSIONS_UNAVAILABLE');}
+  if(!response.ok){let data;try{data=await response.json();}catch{}const error=new UsersApiError(data?.error||'PERMISSIONS_UNAVAILABLE',response.status);denied(error,epoch);throw error;}
+  let result;
+  try{result=image?await response.blob():await response.json();}catch{throw new UsersApiError(method==='POST'?'RESULT_NOT_CONFIRMED':'PERMISSIONS_UNAVAILABLE');}
+  if(epoch!==sessionEpoch)throw new UsersApiError('STALE_REQUEST');
+  return result;
+  })();
+  if(key)pendingReads.set(key,{promise:task,controller});
+  try{return await task;}finally{clearTimeout(timer);if(key&&pendingReads.get(key)?.promise===task)pendingReads.delete(key);}
 }
 export function usersErrorText(error) {
   const messages = {

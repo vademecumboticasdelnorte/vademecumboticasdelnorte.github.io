@@ -1,6 +1,7 @@
 import { usersRequest, setUsersSessionProvider, usersErrorText, UsersApiError } from './usuarios-api.js';
 import {isApplicationRole} from './roles.js';
 import {passwordMeetsPolicy,passwordAdvice,PASSWORD_POLICY_MESSAGE,PASSWORD_MIN_CHARACTERS} from './password-policy.js';
+import {refreshPermissionContext} from './permisos-local.js';
 let client;
 const technicalBindingKey = 'vbn-remote-technical-session';
 function technicalBinding() {
@@ -15,14 +16,15 @@ async function signInTechnical(usuario, password) {
     if (!result?.access_token || !result.refresh_token || !result.user?.id || result.token_type !== 'bearer'
         || !Number.isSafeInteger(result.version) || result.version < 1) throw new UsersApiError('SESSION_NOT_AUTHORIZED',401);
     sessionStorage.setItem(technicalBindingKey, JSON.stringify({ id: result.user.id, version: result.version }));
-    const { error } = await client.auth.setSession({ access_token: result.access_token, refresh_token: result.refresh_token });
-    if (error || !await verify() || !isApplicationRole(profile?.rol) || profile.id !== result.user.id) {
+    const { data:authData,error } = await client.auth.setSession({ access_token: result.access_token, refresh_token: result.refresh_token });
+    if (error || !await verify(undefined,authData?.user) || !isApplicationRole(profile?.rol) || profile.id !== result.user.id) {
       await rejectSession('No se pudo verificar la sesión del técnico.');
       throw new UsersApiError('SESSION_NOT_AUTHORIZED',401);
     }
     location.hash = '#catalogo';
 }
 let revision = 0;
+let verification=null;
 let busy = false;
 let listener = () => {};
 const callbackURL = new URL(location.href);
@@ -65,6 +67,7 @@ function concealPassword() {
 }
 
 function setRecovery() {
+  verification=null;
   syncRecoveryRequirements();
   const actions = document.querySelector('#login-actions');
   if (actions) actions.hidden = true;
@@ -113,6 +116,7 @@ function publish(value) {
 }
 
 async function rejectSession(text) {
+  verification=null;
   revision++;
   publish(null);
   message(text);
@@ -124,12 +128,23 @@ async function rejectSession(text) {
   }
 }
 
-async function verify(expectedRole) {
+export function revalidateAccess(){return verify();}
+async function verify(expectedRole,validatedUser) {
   if (recovery || authCallbackPending) return false;
-  const current = ++revision;
+  if(!verification)verification=performVerification(++revision,validatedUser);
+  const pending=verification;
+  try{
+    const accepted=await pending;
+    if(accepted&&expectedRole&&profile?.rol!==expectedRole){await rejectSession('Este acceso requiere la cuenta administradora.');return false;}
+    return accepted;
+  }finally{if(verification===pending)verification=null;}
+}
+async function performVerification(current,validatedUser){
   // Una comprobación en curso no equivale a cerrar la sesión.
   try {
-    const { data: { user }, error } = await client.auth.getUser();
+    // Solo se reutiliza la respuesta inmediata de Auth al iniciar sesion o setSession.
+    // Las comprobaciones posteriores siguen consultando getUser en el servidor.
+    const { data: { user }, error } = validatedUser?{data:{user:validatedUser},error:null}:await client.auth.getUser();
     if (current !== revision) return false;
     if (error || !user) {
       await rejectSession('Inicia sesión para acceder al catálogo.');
@@ -144,20 +159,24 @@ async function verify(expectedRole) {
       try { await usersRequest('access','renew',{ version: binding.version },{ token: sessionData.session?.access_token }); }
       catch { await rejectSession('Tu sesión ya no está autorizada. Inicia sesión nuevamente.'); return false; }
     }
-    const { data, error: profileError } = await client.schema('public').from('perfiles')
+    const profileRequest=client.schema('public').from('perfiles')
       .select('id,usuario,nombres,apellidos,rol,activo').eq('id', user.id).maybeSingle();
+    const permissionRequest=window.VBN_APP_CONFIG?refreshPermissionContext(user.id,{background:true,loader:async()=>{
+      const {data,error}=await client.rpc('vbn_permissions',{p_action:'self',p_body:{}});
+      if(error||data?.user_id!==user.id)throw new UsersApiError('SESSION_NOT_AUTHORIZED',403);
+      return data;
+    }}):Promise.resolve(null);
+    const [{data,error:profileError},permissionContext]=await Promise.all([profileRequest,permissionRequest]);
     if (current !== revision) return false;
-    if (profileError || !data || data.id !== user.id || data.activo !== true || typeof data.nombres !== 'string' || !data.nombres.trim() || !isApplicationRole(data.rol)
-        || (expectedRole && data.rol !== expectedRole)) {
+    if (profileError || !data || data.id !== user.id || data.activo !== true || typeof data.nombres !== 'string' || !data.nombres.trim() || !isApplicationRole(data.rol)) {
       await rejectSession(profileError
         ? 'No se pudo consultar tu perfil. Comprueba la conexión y los permisos con el administrador.'
         : 'Tu perfil no existe, está incompleto o está inactivo. Contacta al administrador.');
       return false;
     }
     if(window.VBN_APP_CONFIG){
-      const {data:permissionContext,error:permissionError}=await client.rpc('vbn_permissions',{p_action:'self',p_body:{}});
       if(current!==revision)return false;
-      if(permissionError||permissionContext?.user_id!==user.id){await rejectSession('Tu sesión ya no está autorizada. Inicia sesión nuevamente.');return false;}
+      if(permissionContext?.user_id!==user.id){await rejectSession('Tu sesión ya no está autorizada. Inicia sesión nuevamente.');return false;}
     }
     publish(data);
     message('');
@@ -311,13 +330,13 @@ export async function initializeAuth(onChange) {
         email: identifier, password: passwordInput.value
       });
       passwordInput.value = '';
-      const { error } = await request;
+      const { data:authData,error } = await request;
       if (error) {
         message(error.code === 'invalid_credentials' ? 'Usuario o contraseña incorrectos.'
           : error.code === 'email_not_confirmed' ? 'Debes confirmar tu correo electrónico antes de iniciar sesión.'
           : error.status === 429 ? 'Demasiados intentos. Espera unos minutos y vuelve a intentarlo.'
           : 'No se pudo iniciar sesión. Revisa tu conexión y vuelve a intentarlo.');
-      } else if (await verify('administrador')) {
+      } else if (await verify('administrador',authData?.user)) {
         form.reset();
         location.hash = '#catalogo';
       }
@@ -370,12 +389,14 @@ export async function initializeAuth(onChange) {
         setRecovery();
         if (!authCallbackPending) setTimeout(() => { void checkRecoverySession().catch(() => message('No se pudo verificar el enlace. Revisa tu conexión y solicita uno nuevo.')); }, 0);
       } else if (event === 'SIGNED_OUT') {
+        verification=null;
         recoveryReady = false;
         updateButton.disabled = true;
         revision++;
         publish(null);
       } else if (['SIGNED_IN', 'TOKEN_REFRESHED', 'USER_UPDATED'].includes(event) && !busy && !recovery && !authCallbackPending) {
         if (profile && profile.id !== session?.user?.id) {
+          verification=null;
           revision++;
           publish(null);
         }

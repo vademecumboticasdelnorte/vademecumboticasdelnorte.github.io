@@ -5,16 +5,18 @@ import {ARTICLE_PERMISSIONS,canReadPhoto,canManagePhoto,photoScope,formSignature
 export let catalogManagementReady=false;
 export let productManagementState='idle',productManagementError='';
 let getProfile,root,dialog,owner=null,epoch=0,products=[],labs=[],tab='products',busy=false,previews=[],previewEpoch=0;
+let pendingLoad=null,pendingOwner=null;
 const permissions=ARTICLE_PERMISSIONS;
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const admin=()=>getProfile?.()?.rol==='administrador'&&permissionContextReady(getProfile?.()?.id)&&canPermission('users.manage')&&canPermission('permissions.manage');
-const hasManagementPermission=()=>catalogManagementReady&&Boolean(getProfile?.())&&permissionContextReady(getProfile?.()?.id)&&(admin()||permissions.some(code=>canPermission(code)));
+export const canAccessProductManagement=()=>Boolean(getProfile?.())&&permissionContextReady(getProfile?.()?.id)&&(admin()||permissions.some(code=>canPermission(code)));
+const hasManagementPermission=()=>catalogManagementReady&&canAccessProductManagement();
 export const canManageProducts=()=>productManagementState==='ready'&&hasManagementPermission();
 const photoManager=()=>canManagePhoto(canPermission);
 const labCreator=()=>admin()||canPermission('laboratory.create');
 const status=text=>{const target=root?.querySelector('#catalog-management-status');if(target)target.textContent=text;};
 const request=(action,body)=>localCatalogRequest('/api/catalogo/acciones/'+action,{method:'POST',body});
-const changed=()=>window.dispatchEvent(new CustomEvent('vbn-catalog-changed'));
+const changed=(detail={})=>window.dispatchEvent(new CustomEvent('vbn-catalog-changed',{detail:{...detail,userId:owner}}));
 const stillAllowed=id=>id===owner&&id===getProfile?.()?.id&&canManageProducts();
 function cleanup(){previewEpoch++;for(const draft of previews)if(draft.url)URL.revokeObjectURL(draft.url);previews=[];}
 let initialForm=null,uncertain=false;
@@ -35,20 +37,46 @@ export function initializeProductManagement(profileGetter){
  dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
  dialog.addEventListener('close',()=>{if(!dialog.open&&!busy){dialog.replaceChildren();cleanup();}});
 }
-export async function refreshProductManagement({permissionsValidated=false}={}){
+export function resetProductManagement(){
+ epoch++;owner=null;pendingLoad=null;pendingOwner=null;products=[];labs=[];tab='products';
+ catalogManagementReady=false;productManagementState='idle';productManagementError='';
+ if(dialog?.open)dialog.close();dialog?.replaceChildren();cleanup();initialForm=null;uncertain=false;busy=false;
+ root?.replaceChildren();
+}
+export function applyProductManagementChange(detail){
+ if(owner!==getProfile?.()?.id||productManagementState!=='ready')return;
+ for(const product of [...(detail.products||[]),...(detail.product?[detail.product]:[])]){
+  if(!product||typeof product.codigo!=='string')continue;
+  const index=products.findIndex(p=>p.codigo===product.codigo);
+  if(product.activo===false&&!admin()){if(index>=0)products.splice(index,1);continue;}
+  if(index<0)products.push(product);else products[index]=product;
+ }
+ if(detail.laboratory){const i=labs.findIndex(l=>l.id===detail.laboratory.id);if(i<0)labs.push(detail.laboratory);else labs[i]=detail.laboratory;labs.sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));}
+ render();
+}
+export async function refreshProductManagement({permissionsValidated=false,force=false}={}){
+ const id=getProfile?.()?.id??null;
+ if(id&&pendingLoad&&pendingOwner===id)return pendingLoad;
+ if(!force&&id===owner&&productManagementState==='ready'&&permissionContextReady(id))return;
+ const task=loadProductManagement(permissionsValidated);
+ pendingLoad=task;pendingOwner=id;
+ try{return await task;}finally{if(pendingLoad===task){pendingLoad=null;pendingOwner=null;}}
+}
+async function loadProductManagement(permissionsValidated){
  const id=getProfile?.()?.id??null,current=++epoch;
- if(owner!==id){owner=id;products=[];labs=[];if(dialog.open){dialog.close();dialog.replaceChildren();cleanup();}}
+ if(owner!==id){owner=id;products=[];labs=[];root.replaceChildren();if(dialog.open){dialog.close();dialog.replaceChildren();cleanup();}}
  if(!id){catalogManagementReady=false;productManagementState='idle';productManagementError='';return;}
  productManagementState='loading';productManagementError='';
  try{
-  const mode=await localCatalogRequest('/api/catalogo/estado',{publicRequest:true});
+  if(!permissionsValidated||!permissionContextReady(id))await refreshPermissionContext(id);
+  if(current!==epoch||getProfile?.()?.id!==id)return;
+  if(!canAccessProductManagement()){productManagementState='denied';return;}
+  const [mode,data,branches]=await Promise.all([localCatalogRequest('/api/catalogo/estado',{publicRequest:true}),localCatalogRequest('/api/catalogo/gestion'),localCatalogRequest('/api/laboratorios')]);
   if(current!==epoch||getProfile?.()?.id!==id)return;
   catalogManagementReady=mode.enabled===true;
   if(!catalogManagementReady){productManagementState='disabled';return;}
-  if(!permissionsValidated||!permissionContextReady(id))await refreshPermissionContext(id);
   if(current!==epoch||getProfile?.()?.id!==id)return;
   if(!hasManagementPermission()){productManagementState='denied';if(dialog.open){dialog.close();dialog.replaceChildren();cleanup();}return;}
-  const [data,branches]=await Promise.all([localCatalogRequest('/api/catalogo/gestion'),localCatalogRequest('/api/laboratorios')]);
   if(current!==epoch||getProfile?.()?.id!==id)return;
   if(!hasManagementPermission()){productManagementState='denied';return;}
   if(!Array.isArray(data.products)||!Array.isArray(branches))throw Error('INVALID_CATALOG');
@@ -74,7 +102,7 @@ function ensureLayout(){
  for(const id of ['catalog-manage-search','catalog-manage-lab','catalog-manage-active','catalog-manage-photo'])root.querySelector('#'+id).addEventListener(id.endsWith('search')?'input':'change',render);
  root.querySelector('#catalog-new').onclick=()=>editor();
  root.querySelector('#catalog-add-lab').onclick=addLab;
- root.querySelector('#catalog-manage-refresh').onclick=()=>{void refreshProductManagement();};
+ root.querySelector('#catalog-manage-refresh').onclick=()=>{void refreshProductManagement({force:true});};
  root.querySelector('#admin-products').onclick=event=>{
   const button=event.target.closest('button[data-catalog-action]'),product=products.find(p=>p.codigo===button?.dataset.code);
   if(!product||!canManageProducts())return;
@@ -135,7 +163,7 @@ function editor(product){
    const done=result=>{if(!stillAllowed(id)||!labCreator())return;if(!result?.id||typeof result.nombre!=='string')throw new UsersApiError('RESULT_NOT_CONFIRMED');
     if(!labs.some(l=>l.id===result.id))labs.push(result);labs.sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'));
     const option=new Option(result.nombre,result.id);form.elements.laboratorio_id.add(option);form.elements.laboratorio_id.value=result.id;
-    box.querySelector('[role="status"]').textContent='Laboratorio guardado y seleccionado. Los datos del producto se conservan.';input.value='';input.disabled=false;save.disabled=false;form.querySelector('[type="submit"]').disabled=false;labRequestId=crypto.randomUUID();changed();};
+    box.querySelector('[role="status"]').textContent='Laboratorio guardado y seleccionado. Los datos del producto se conservan.';input.value='';input.disabled=false;save.disabled=false;form.querySelector('[type="submit"]').disabled=false;labRequestId=crypto.randomUUID();changed({laboratory:result});};
    try{done(await request('lab_create',{request_id:labRequestId,nombre:input.value}));}
    catch(error){box.querySelector('[role="status"]').textContent=usersErrorText(error);if(error.code==='RESULT_NOT_CONFIRMED'){offerCheck(box,labRequestId,done);form.querySelector('[type="submit"]').disabled=true;}else{save.disabled=false;input.disabled=false;}}
    finally{busy=false;}
@@ -145,7 +173,7 @@ function editor(product){
   event.preventDefault();if(busy||uncertain||!stillAllowed(id)||!canPermission(form.dataset.permission))return;busy=true;
   const button=form.querySelector('[type="submit"]');button.disabled=true;
   const fields=Object.fromEntries(new FormData(form));const body={...fields,request_id:requestId,...(product?{expected_revision:product.revision}:{})};
-  const done=result=>{if(!stillAllowed(id))return;if(result?.codigo!==fields.codigo)throw new UsersApiError('RESULT_NOT_CONFIRMED');busy=false;close(true);status('Producto '+fields.codigo+' guardado correctamente.');changed();};
+  const done=result=>{if(!stillAllowed(id))return;if(result?.codigo!==fields.codigo)throw new UsersApiError('RESULT_NOT_CONFIRMED');busy=false;close(true);status('Producto '+fields.codigo+' guardado correctamente.');changed({product:result});};
   try{done(await request(product?'edit':'create',body));}
   catch(error){if(stillAllowed(id))form.querySelector('#catalog-dialog-status').textContent=usersErrorText(error)+' Operación: '+requestId;if(error.code==='RESULT_NOT_CONFIRMED')offerCheck(form,requestId,done);else if(error.code!=='CATALOG_CONFLICT')button.disabled=false;}
   finally{busy=false;}
@@ -172,7 +200,7 @@ function offerCheck(container,requestId,done){
 }
 async function executeState(product,action){
  if(busy)return;busy=true;const id=owner,requestId=crypto.randomUUID();
- const done=result=>{if(!stillAllowed(id))return;if(result?.codigo!==product.codigo)throw new UsersApiError('RESULT_NOT_CONFIRMED');status(action==='photo_unlink'?'Fotografía desvinculada. El archivo original se conserva.':'Estado guardado correctamente.');changed();};
+ const done=result=>{if(!stillAllowed(id))return;if(result?.codigo!==product.codigo)throw new UsersApiError('RESULT_NOT_CONFIRMED');status(action==='photo_unlink'?'Fotografía desvinculada. El archivo original se conserva.':'Estado guardado correctamente.');changed({product:result});};
  try{done(await request(action,{request_id:requestId,codigo:product.codigo,expected_revision:product.revision}));}
  catch(error){status(usersErrorText(error));if(error.code==='RESULT_NOT_CONFIRMED'){
   busy=false;if(open('Comprobar operación','<p>No repitas la operación sobre '+esc(product.codigo)+' — '+esc(product.producto)+'.</p>'))offerCheck(dialog,requestId,result=>{close(true);done(result);});
@@ -189,7 +217,7 @@ function addLab(){
  const form=dialog.querySelector('form'),requestId=crypto.randomUUID(),id=owner;
  markForm();
  form.onsubmit=async event=>{event.preventDefault();if(busy||uncertain||!stillAllowed(id)||!labCreator())return;busy=true;const button=form.querySelector('button');button.disabled=true;
- const done=result=>{if(!stillAllowed(id))return;if(!result?.id||typeof result.nombre!=='string')throw new UsersApiError('RESULT_NOT_CONFIRMED');busy=false;close(true);status('Laboratorio '+result.nombre+' guardado.');changed();};
+ const done=result=>{if(!stillAllowed(id))return;if(!result?.id||typeof result.nombre!=='string')throw new UsersApiError('RESULT_NOT_CONFIRMED');busy=false;close(true);status('Laboratorio '+result.nombre+' guardado.');changed({laboratory:result});};
  try{done(await request('lab_create',{request_id:requestId,nombre:form.elements.nombre.value}));}
  catch(error){form.querySelector('[role="alert"]').textContent=usersErrorText(error);if(error.code==='RESULT_NOT_CONFIRMED')offerCheck(form,requestId,done);else button.disabled=false;}finally{busy=false;}};
 }
@@ -244,7 +272,7 @@ function renderPreviews(){
  '<div class="table-scroll"><table class="catalog-preview"><thead><tr><th>Vista previa</th><th>Archivo / código</th><th>Confirmación</th><th>Resultado</th></tr></thead><tbody>'+
  previews.map((p,i)=>'<tr><td>'+(p.url?'<img class="catalog-thumb" src="'+p.url+'" alt="Vista previa" loading="lazy">':'—')+'</td><td>'+esc(p.name)+'<br>'+esc(p.product?.codigo)+'</td><td>'+(p.status==='preview'&&p.product?.foto?'<label><input type="checkbox" data-replace="'+i+'" '+(p.confirmed?'checked':'')+'> Confirmo reemplazar la foto existente</label>':'')+'</td><td>'+esc(p.message||(p.status==='preview'?'Lista para guardar':p.status==='saved'?'Guardada':'No válida'))+(p.status==='unknown'?'<br><code>'+esc(p.requestId)+'</code><button type="button" data-check="'+i+'">Comprobar resultado</button>':'')+'</td></tr>').join('')+'</tbody></table></div><p role="status" id="catalog-upload-summary"></p><button type="button" id="catalog-upload-save">Guardar fotografía</button>';
  area.querySelectorAll('[data-replace]').forEach(input=>input.onchange=()=>{previews[Number(input.dataset.replace)].confirmed=input.checked;updateSave();});
- area.querySelectorAll('[data-check]').forEach(button=>button.onclick=async()=>{if(busy)return;button.disabled=true;const draft=previews[Number(button.dataset.check)];try{const result=await request('operation',{request_id:draft.requestId});if(result.complete===true){if(result.result?.codigo!==draft.product.codigo||!result.result?.foto)throw Error('INVALID_UPLOAD');draft.status='saved';close(true);status('Fotografía guardada; resultado confirmado.');changed();return;}draft.message='Sigue pendiente. No repitas la carga.';renderPreviews();}catch(error){draft.message=usersErrorText(error);renderPreviews();}});
+ area.querySelectorAll('[data-check]').forEach(button=>button.onclick=async()=>{if(busy)return;button.disabled=true;const draft=previews[Number(button.dataset.check)];try{const result=await request('operation',{request_id:draft.requestId});if(result.complete===true){if(result.result?.codigo!==draft.product.codigo||!result.result?.foto)throw Error('INVALID_UPLOAD');draft.status='saved';close(true);status('Fotografía guardada; resultado confirmado.');changed({product:result.result});return;}draft.message='Sigue pendiente. No repitas la carga.';renderPreviews();}catch(error){draft.message=usersErrorText(error);renderPreviews();}});
  area.querySelector('#catalog-upload-save').onclick=()=>{void savePhotos();};updateSave();
 }
 function updateSave(){
@@ -257,7 +285,7 @@ async function savePhotos(){
  const list=previews.filter(p=>p.status==='preview');if(!list.length||list.some(p=>!p.confirmed))return;
  const replacements=list.filter(p=>p.product.foto).length;
  if(replacements&&!confirm('Se reemplazará la fotografía de '+list[0].product.codigo+' — '+list[0].product.producto+'. ¿Confirmas?'))return;
- busy=true;updateSave();const id=owner;let saved=0;
+ busy=true;updateSave();const id=owner;let saved=0;const savedProducts=[];
  for(const draft of list){
   if(!stillAllowed(id))break;
   if(!canPermission(draft.product.foto?'product.photo.replace':'product.photo.upload')){draft.status='failed';draft.message='No tienes el permiso necesario.';break;}
@@ -265,9 +293,9 @@ async function savePhotos(){
   try{
    const result=await localCatalogRequest('/api/fotos/'+draft.product.codigo,{method:'POST',body:draft.blob,timeout:60000,headers:{'Content-Type':draft.blob.type,'x-vbn-filename':draft.name,'x-vbn-request':draft.requestId,'x-vbn-revision':String(draft.product.revision),'x-vbn-replace':String(draft.confirmed)}});
    if(result?.codigo!==draft.product.codigo||!result?.foto)throw new UsersApiError('RESULT_NOT_CONFIRMED');
-   draft.status='saved';draft.message='Guardada correctamente.';saved++;
+   draft.status='saved';draft.message='Guardada correctamente.';saved++;savedProducts.push(result);
   }catch(error){draft.status=error.code==='RESULT_NOT_CONFIRMED'?'unknown':'failed';draft.message=usersErrorText(error);if(['PERMISSION_DENIED','UNAUTHENTICATED','CATALOG_NOT_READY'].includes(error.code))break;}
  }
- busy=false;if(saved&&stillAllowed(id)){close(true);status('Fotografía guardada correctamente.');changed();}
+ busy=false;if(saved&&stillAllowed(id)){close(true);status('Fotografía guardada correctamente.');changed({products:savedProducts});}
  else if(stillAllowed(id)&&dialog.open)renderPreviews();else cleanup();
 }

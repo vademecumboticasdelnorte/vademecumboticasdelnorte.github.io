@@ -4,6 +4,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp
 const normalize = value => String(value).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
 let checkAccess, owner = null, root, dialog, users = [], branches = [], offset = 0, revision = 0, returnFocus;
 let permissionSchemaReady=false,modalRevision=0;
+let usersLoaded=false,usersLoading=false;
 let rolesReady=false,canAssignAdministrator=false,roles=[{code:'tecnico',label:'TÉCNICO',defaults:['catalog.read','product.read']}];
 const iconPaths={edit:'<path d="m16 3 5 5-12 12-6 1 1-6Z M14 5l5 5"/>',block:'<circle cx="12" cy="12" r="9"/><path d="m6 6 12 12"/>',
  shield:'<path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z"/><path d="m8 12 3 3 5-6"/>',
@@ -44,15 +45,16 @@ export function syncUsersAccess() {
   const id = checkAccess?.() || null;
   document.querySelector('[data-nav="usuarios"]').hidden = !id;
   if (owner !== id) {
-    revision++; closeDialog(); owner = id; users = []; branches = []; offset = 0;
+    revision++; closeDialog(); owner = id; users = []; branches = []; offset = 0;usersLoaded=false;usersLoading=false;
     root.querySelector('#users-search').value = ''; status(''); render();
-    if (owner) void refresh();
   }
+  if(owner&&location.hash==='#usuarios'&&!usersLoaded&&!usersLoading)void refresh();
   if (location.hash !== '#usuarios') closeDialog();
 }
 async function refresh() {
   if (!allowed()) return;
   const current = ++revision, currentOwner = owner;
+  usersLoading=true;
   status('Consultando técnicos y sucursales…');
   try {
     const [result, loadedBranches] = await Promise.all([usersRequest('admin','list',{limit,offset}),activeBranches()]);
@@ -61,12 +63,12 @@ async function refresh() {
     rolesReady=result.roles_ready===true;canAssignAdministrator=result.can_assign_administrator===true;
     roles=rolesReady?result.roles:[{code:'tecnico',label:'TÉCNICO',defaults:['catalog.read','product.read']}];
     if(!Array.isArray(roles)||roles.some(role=>!isApplicationRole(role.code)||!Array.isArray(role.defaults)))throw Error('INVALID_ROLES');
-    users = result.users; branches = loadedBranches; permissionSchemaReady=result.permissions_ready===true;render();
+    users = result.users; branches = loadedBranches;usersLoaded=true; permissionSchemaReady=result.permissions_ready===true;render();
     status(branches.length ? '' : 'No hay sucursales activas. No se pueden crear técnicos todavía.');
   } catch (error) {
     if (current !== revision || owner !== currentOwner) return;
     users = []; render(); status(usersErrorText(error));
-  }
+  }finally{if(current===revision)usersLoading=false;}
 }
 function render() {
   const query = normalize(root.querySelector('#users-search').value);

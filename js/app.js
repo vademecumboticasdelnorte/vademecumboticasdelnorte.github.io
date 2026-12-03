@@ -1,19 +1,21 @@
 'use strict';
-import { profile, initializeAuth, authCallbackPending, authInitializing, technicalAccessAvailable } from './auth.js';
+import { profile, initializeAuth, authCallbackPending, authInitializing, technicalAccessAvailable,revalidateAccess } from './auth.js';
 import { initializeTechnicalAccess, syncTechnicalAccess } from './acceso-tecnicos.js';
 
 import { combineCatalog, searchCatalog, needsReview } from './catalogo.js';
 import { initializeUsers, syncUsersAccess } from './usuarios-local.js';
-import { permissionsEnabled, permissionState, permissionContextReady, refreshPermissionContext, canPermission, clearPermissionMedia, hydrateProtectedPhotos,refreshChangedPermissions } from './permisos-local.js';
-import {localCatalogRequest,usersErrorText} from './usuarios-api.js';
-import {initializeProductManagement,refreshProductManagement,canManageProducts,catalogManagementReady,productManagementState,productManagementError} from './productos-local.js';
+import { permissionsEnabled, permissionState, permissionContextReady, refreshPermissionContext, canPermission, clearPermissionMedia, hydrateProtectedPhotos,refreshChangedPermissions,permissionSignature,invalidateProductPhoto } from './permisos-local.js';
+import {localCatalogRequest,usersErrorText,clearSessionRequests,UsersApiError} from './usuarios-api.js';
+import {initializeProductManagement,refreshProductManagement,canAccessProductManagement,catalogManagementReady,productManagementState,productManagementError,resetProductManagement,applyProductManagementChange} from './productos-local.js';
 
-initializeUsers(() => !authInitializing && !authCallbackPending && profile?.rol === 'administrador' ? profile.id : null);
+initializeUsers(() => !authInitializing && !authCallbackPending && profile?.rol === 'administrador'&&permissionContextReady(profile.id)&&canPermission('users.manage') ? profile.id : null);
 initializeTechnicalAccess(technicalAccessAvailable);
 initializeProductManagement(()=>!authInitializing&&!authCallbackPending?profile:null);
 
 const grid = document.querySelector('#product-grid');
 let products = [];
+const details=new Map(),detailRequests=new Map(),detailVersions=new Map(),scrollPositions=new Map();
+let activeRoute='',navigationRevision=0,lastDetailKey='';
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const displayValue = (value) => escapeHtml(value ?? 'No consignado en el archivo');
 const productName = (product) => product.nombre || 'Sin nombre en el archivo';
@@ -46,6 +48,7 @@ function renderCatalog() {
     grid.innerHTML='<p class="empty-state">No tienes permiso para consultar el catálogo.</p>';
     document.querySelector('#result-count').textContent='0';return;
   }
+  updateLaboratories();
   const query = document.querySelector('#search').value;
   const laboratory = document.querySelector('#laboratory-filter')?.value || '';
   const filtered = searchCatalog(products, query).filter(product => !laboratory || product.laboratorio === laboratory);
@@ -55,6 +58,13 @@ function renderCatalog() {
   document.querySelector('#empty-state').hidden = filtered.length !== 0;
   hydrateProtectedPhotos();
 }
+let laboratoryOptions='';
+function updateLaboratories(){
+ const names=[...new Set(products.map(p=>p.laboratorio).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'es'));
+ const key=JSON.stringify(names),filter=document.querySelector('#laboratory-filter');
+ if(filter&&key!==laboratoryOptions){const selected=filter.value;filter.innerHTML='<option value="">Todos los laboratorios</option>'+names.map(n=>`<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');if(names.includes(selected))filter.value=selected;laboratoryOptions=key;}
+ const count=document.querySelector('#laboratory-count');if(count)count.textContent=names.length+' laboratorios';
+}
 
 async function renderDetail(code) {
   if (!profile) return;
@@ -63,9 +73,22 @@ async function renderDetail(code) {
   if(permissionsEnabled){
     const owner=profile.id,current=catalogRevision;
     if(!canPermission('product.read')){detail.innerHTML='<p class="empty-state">No tienes permiso para ver fichas de productos.</p>';return;}
-    detail.innerHTML='<p class="muted">Consultando ficha…</p>';
-    try{const data=await localCatalogRequest('/api/productos/'+code);if(profile?.id!==owner||catalogRevision!==current)return;product=combineCatalog([data.product],data.photo?[data.photo]:[])[0];}
-    catch(error){if(profile?.id===owner)detail.textContent=usersErrorText(error);return;}
+    const version=detailVersions.get(code)||0,key=current+':'+code+':'+version;
+    if(lastDetailKey===key)return;
+    product=details.get(code)||product;
+    if(!product){
+      detail.innerHTML='<p class="muted">Consultando ficha…</p>';
+      try{
+        let pending=detailRequests.get(key);
+        if(!pending){pending=localCatalogRequest('/api/productos/'+code);detailRequests.set(key,pending);}
+        let data;try{data=await pending;}finally{if(detailRequests.get(key)===pending)detailRequests.delete(key);}
+        if(profile?.id!==owner||catalogRevision!==current||(detailVersions.get(code)||0)!==version)return;
+        if(data.product?.codigo!==code)throw Error('INVALID_PRODUCT');
+        product=combineCatalog([data.product],data.photo?[data.photo]:[])[0];details.set(code,product);
+      }catch(error){if(profile?.id===owner&&catalogRevision===current&&location.hash==='#ficha/'+encodeURIComponent(code))detail.textContent=usersErrorText(error);return;}
+    }
+    if(location.hash!=='#ficha/'+encodeURIComponent(code))return;
+    lastDetailKey=key;
   }
   if (!product) {
     detail.innerHTML = '<a class="back-link" href="#catalogo">← Volver al catálogo</a><h1 id="detail-title">Producto no encontrado</h1><p class="muted">Selecciona uno de los productos del catálogo.</p>';
@@ -88,7 +111,7 @@ let accessLoading=false,accessError='';
 
 function navigate() {
   syncUsersAccess();
-  document.querySelector('[data-nav="administracion"]').hidden=!canManageProducts();
+  document.querySelector('[data-nav="administracion"]').hidden=!canAccessProductManagement();
   // El SDK debe consumir los parámetros de autenticación antes de normalizar la ruta.
   if (authInitializing || authCallbackPending) return;
   const loading=document.querySelector('#auth-loading');
@@ -97,7 +120,9 @@ function navigate() {
   if (!profile && view !== 'acceso') view = 'acceso';
   if (view==='usuarios'&&profile?.rol!=='administrador')view='catalogo';
   if (profile && view === 'acceso') view = 'catalogo';
-  const articlePending=view==='administracion'&&['idle','loading'].includes(productManagementState);
+  if(view==='administracion'&&!canAccessProductManagement()&&permissionContextReady(profile?.id))view='catalogo';
+  if(view==='administracion'&&canAccessProductManagement()&&productManagementState==='idle')void refreshProductManagement({permissionsValidated:true}).then(navigate);
+  const articlePending=view==='administracion'&&canAccessProductManagement()&&['idle','loading'].includes(productManagementState);
   const articleError=view==='administracion'&&(productManagementState==='error'||productManagementState==='disabled');
   const failed=Boolean(accessError)||permissionState==='error'||articleError;
   if(profile&&view!=='usuarios'&&(accessLoading||!permissionContextReady(profile.id)||articlePending||failed)){
@@ -112,8 +137,12 @@ function navigate() {
     return; // Un permiso pendiente no cambia la ruta ni concede acceso.
   }
   loading.hidden=true;loading.removeAttribute('aria-busy');
-  if(view==='administracion'&&!canManageProducts())view='catalogo';
   if (view !== requested) history.replaceState(null, '', `#${view}`);
+  const nextRoute=view+(view==='ficha'?'/'+(code||''):'');
+  if(nextRoute!==activeRoute){
+    activeRoute=nextRoute;const stamp=++navigationRevision;
+    requestAnimationFrame(()=>{if(stamp===navigationRevision)window.scrollTo(0,scrollPositions.get(nextRoute)||0);});
+  }
   document.body.classList.toggle('login-page', view === 'acceso');
   document.querySelectorAll('.view').forEach((section) => { section.hidden = section.id !== view; });
   document.querySelectorAll('[data-nav]').forEach((link) => {
@@ -135,38 +164,43 @@ function navigate() {
 let catalogRevision = 0;
 let catalogUserId = null;
 let catalogRole = null;
+let catalogPermissions='';
 async function accessChanged() {
   syncTechnicalAccess();
   if (authInitializing) return;
   const userId = profile?.id ?? null;
   const role = profile?.rol ?? null;
-  if (userId === catalogUserId && role === catalogRole) {
+  const signature=permissionSignature();
+  if (userId === catalogUserId && role === catalogRole&&signature===catalogPermissions) {
     navigate();
     return;
   }
   catalogUserId = userId;
   catalogRole = role;
+  catalogPermissions=signature;
   const current = ++catalogRevision;
   accessLoading=Boolean(profile);accessError='';
   products = [];
-  clearPermissionMedia();
+  clearSessionRequests();clearPermissionMedia({keepContext:Boolean(userId&&permissionContextReady(userId))});
+  details.clear();detailRequests.clear();detailVersions.clear();lastDetailKey='';scrollPositions.clear();laboratoryOptions='';resetProductManagement();
   grid.replaceChildren();
   document.querySelector('#ficha').replaceChildren();
-  document.querySelector('#admin-products').replaceChildren();
+  document.querySelector('#admin-products')?.replaceChildren();
   document.querySelector('#search').value = '';
   const laboratoryFilter = document.querySelector('#laboratory-filter');
   if (laboratoryFilter) { laboratoryFilter.value = ''; laboratoryFilter.innerHTML = '<option value="">Todos los laboratorios</option>'; }
   navigate();
   if (!profile) {void refreshProductManagement();return;}
   try {
-    await refreshPermissionContext(userId);
+    if(!permissionContextReady(userId))await refreshPermissionContext(userId);
+    catalogPermissions=permissionSignature();
     if(current!==catalogRevision||profile?.id!==userId)return;
     let loaded,photos;
     if(permissionsEnabled){
       if(canPermission('catalog.read')){const data=await localCatalogRequest('/api/catalogo');loaded=data.products;photos=data.photos;}
       else{loaded=[];photos=[];}
     }else{
-      throw new Error('No se pudieron verificar los permisos del catálogo.');
+      throw new UsersApiError('PERMISSIONS_NOT_READY');
     }
     if (current !== catalogRevision || !profile) return;
     products = combineCatalog(loaded, photos);
@@ -174,8 +208,6 @@ async function accessChanged() {
     if (laboratoryFilter) laboratoryFilter.innerHTML = '<option value="">Todos los laboratorios</option>' + laboratories.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');
     const laboratoryCount = document.querySelector('#laboratory-count');
     if (laboratoryCount) laboratoryCount.textContent = `${laboratories.length} laboratorios`;
-    await refreshProductManagement({permissionsValidated:true});
-    if(current!==catalogRevision||!profile)return;
     renderCatalog();
     renderAdminProducts();
   } catch(error) {
@@ -189,7 +221,8 @@ async function accessChanged() {
 
 function renderAdminProducts() {
   if(catalogManagementReady)return;
-  document.querySelector('#admin-products').innerHTML = profile?.rol === 'administrador'
+  const table=document.querySelector('#admin-products');if(!table)return;
+  table.innerHTML = profile?.rol === 'administrador'
     ? products.map((product) => `<tr><td>${escapeHtml(product.codigo)}</td><td>${escapeHtml(productName(product))}<br><small class="muted">${statusLabel(product)}</small></td><td><span class="tag">${product.fotoDisponible === true ? 'FOTO LOCAL' : product.fotoDisponible === false ? 'PENDIENTE' : 'POR COMPROBAR'}</span></td><td><button disabled>Editar</button> <button disabled>Cargar imagen</button></td></tr>`).join('')
     : '';
 }
@@ -214,14 +247,58 @@ document.querySelector('#laboratory-filter')?.addEventListener('change', renderC
 window.addEventListener('hashchange', () => {
   navigate();
 });
-window.addEventListener('focus',()=>{if(permissionsEnabled&&profile){catalogUserId=null;void accessChanged();}});
-window.addEventListener('vbn-catalog-changed',()=>{if(profile){catalogUserId=null;void accessChanged();}});
+function rememberScroll(){if(activeRoute)scrollPositions.set(activeRoute,window.scrollY);}
+window.addEventListener('scroll',()=>{if(location.hash.slice(1)===activeRoute)rememberScroll();},{passive:true});
+document.addEventListener('click',event=>{if(event.target.closest('a[href^="#"]'))rememberScroll();},true);
+let foregroundCheck=null;
+function refreshInBackground(){
+ if(!profile||document.hidden||foregroundCheck)return foregroundCheck;
+ foregroundCheck=revalidateAccess().finally(()=>{foregroundCheck=null;});return foregroundCheck;
+}
+window.addEventListener('focus',()=>{void refreshInBackground();});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshInBackground();});
+function clearPrivateData(){
+ catalogRevision++;catalogUserId=null;catalogRole=null;catalogPermissions='';products=[];
+ details.clear();detailRequests.clear();detailVersions.clear();lastDetailKey='';scrollPositions.clear();
+ clearSessionRequests();clearPermissionMedia();resetProductManagement();grid.replaceChildren();document.querySelector('#ficha').replaceChildren();
+ document.querySelector('#search').value='';const filter=document.querySelector('#laboratory-filter');if(filter){filter.innerHTML='<option value="">Todos los laboratorios</option>';filter.value='';}laboratoryOptions='';
+}
+window.addEventListener('vbn-authorization-denied',()=>{if(profile){clearPrivateData();void refreshInBackground();}});
+let catalogRefresh=null;
+async function refreshCatalogInBackground(){
+ if(catalogRefresh||!profile)return catalogRefresh;
+ const owner=profile.id,current=catalogRevision;
+ catalogRefresh=(async()=>{
+  const data=canPermission('catalog.read')?await localCatalogRequest('/api/catalogo'):{products:[],photos:[]};
+  if(profile?.id!==owner||current!==catalogRevision)return;
+  catalogRevision++;products=combineCatalog(data.products,data.photos);details.clear();lastDetailKey='';renderCatalog();
+  if(productManagementState==='ready')await refreshProductManagement({permissionsValidated:true,force:true});
+  navigate();
+ })();
+ try{await catalogRefresh;}catch(error){if(profile?.id===owner&&current===catalogRevision){clearPrivateData();accessError=usersErrorText(error);navigate();}}finally{catalogRefresh=null;}
+}
+window.addEventListener('vbn-catalog-changed',event=>{
+ if(!profile)return;
+ const detail=event.detail||{};if(detail.userId&&detail.userId!==profile.id)return;
+ if(!detail.product&&!detail.products&&!detail.laboratory){void refreshCatalogInBackground();return;}
+ catalogRevision++;
+ for(const record of [...(detail.products||[]),...(detail.product?[detail.product]:[])]){
+  if(typeof record?.codigo!=='string')continue;
+  detailVersions.set(record.codigo,(detailVersions.get(record.codigo)||0)+1);details.delete(record.codigo);invalidateProductPhoto(record.codigo);
+  const index=products.findIndex(p=>p.codigo===record.codigo);
+  if(record.activo!==false&&canPermission('catalog.read')){
+   const photo=record.foto?[{codigo:record.codigo,imagen:'img/'+record.codigo+'.'+(record.foto.extension||'jpg')}]:[];
+   const product=combineCatalog([record],photo)[0];if(index<0)products.push(product);else products[index]=product;
+  }else if(index>=0)products.splice(index,1);
+ }
+ applyProductManagementChange(detail);renderCatalog();navigate();
+});
 let checkingPermissions=false;
 window.setInterval?.(async()=>{
   if(checkingPermissions||!permissionsEnabled||!profile||document.hidden)return;
   checkingPermissions=true;
   try{if(await refreshChangedPermissions()){catalogUserId=null;await accessChanged();}}
-  catch{navigate(); /* Sin permisos verificables se oculta la sección; el servidor sigue validando cada operación. */}
+  catch(error){clearPrivateData();accessError=usersErrorText(error);navigate();}
   finally{checkingPermissions=false;}
 },15000);
 navigate();
