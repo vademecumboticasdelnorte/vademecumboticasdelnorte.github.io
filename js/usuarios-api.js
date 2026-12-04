@@ -40,6 +40,11 @@ export function usersRequest(group, action, body, options = {}) {
   return send('/functions/v1/usuarios-' + (group === 'admin' ? 'admin' : 'acceso') + '/' + action,
     body, { ...options, authenticated: group === 'admin' || ['renew','logout'].includes(action) });
 }
+// RPC autenticada: el servidor determina identidad, rol, examen y calificación.
+export function evaluationsRequest(action,body={}){
+ if(!['state','start','answer','attempt','history','finish','questions','question_save','import','settings','settings_save','emergency','individual_state','individual_save','reports','detail'].includes(action))throw new UsersApiError('INVALID_ACTION');
+ return send('/rest/v1/rpc/vbn_evaluations',{p_action:action,p_body:body},{authenticated:true});
+}
 export async function activeBranches() {
   const data = await send('/rest/v1/sucursales?select=id,nombre,activa&activa=eq.true&order=nombre', undefined,
     { authenticated: true, method: 'GET' });

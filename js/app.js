@@ -1,6 +1,7 @@
 'use strict';
 import { profile, initializeAuth, authCallbackPending, authInitializing, technicalAccessAvailable,revalidateAccess } from './auth.js';
 import { initializeTechnicalAccess, syncTechnicalAccess } from './acceso-tecnicos.js';
+import {evaluationRequired,syncEvaluations} from './evaluaciones.js';
 
 import { combineCatalog, searchCatalog, needsReview } from './catalogo.js';
 import { initializeUsers, syncUsersAccess } from './usuarios-local.js';
@@ -106,6 +107,7 @@ const routes = Object.freeze({
   ficha: {label: 'Ficha de producto'},
   administracion: {label: 'Artículos'},
   usuarios: {label: 'Usuarios'}
+  ,evaluacion: {label:'Evaluación diaria'},'mis-evaluaciones':{label:'Mis evaluaciones'},examenes:{label:'Exámenes'}
 });
 let accessLoading=false,accessError='';
 
@@ -120,12 +122,16 @@ function navigate() {
   if (!profile && view !== 'acceso') view = 'acceso';
   if (view==='usuarios'&&profile?.rol!=='administrador')view='catalogo';
   if (profile && view === 'acceso') view = 'catalogo';
+  if(view==='examenes'&&profile?.rol!=='administrador')view='catalogo';
+  if(['evaluacion','mis-evaluaciones'].includes(view)&&profile?.rol!=='tecnico')view='catalogo';
+  if(evaluationRequired(profile)&&!['evaluacion','mis-evaluaciones'].includes(view))view='evaluacion';
+  syncEvaluations(profile,view,()=>{void revalidateAccess();});
   if(view==='administracion'&&!canAccessProductManagement()&&permissionContextReady(profile?.id))view='catalogo';
   if(view==='administracion'&&canAccessProductManagement()&&productManagementState==='idle')void refreshProductManagement({permissionsValidated:true}).then(navigate);
   const articlePending=view==='administracion'&&canAccessProductManagement()&&['idle','loading'].includes(productManagementState);
   const articleError=view==='administracion'&&(productManagementState==='error'||productManagementState==='disabled');
   const failed=Boolean(accessError)||permissionState==='error'||articleError;
-  if(profile&&view!=='usuarios'&&(accessLoading||!permissionContextReady(profile.id)||articlePending||failed)){
+  if(profile&&!['usuarios','evaluacion','mis-evaluaciones','examenes'].includes(view)&&(accessLoading||!permissionContextReady(profile.id)||articlePending||failed)){
     loading.hidden=false;
     loading.textContent=failed?(accessError||productManagementError||'No se pudieron validar los permisos de acceso. Recarga la página para volver a intentarlo.')
       :(view==='administracion'?'Validando permisos y cargando Artículos…':'Validando permisos y cargando el catálogo…');
@@ -197,7 +203,7 @@ async function accessChanged() {
     if(current!==catalogRevision||profile?.id!==userId)return;
     let loaded,photos;
     if(permissionsEnabled){
-      if(canPermission('catalog.read')){const data=await localCatalogRequest('/api/catalogo');loaded=data.products;photos=data.photos;}
+      if(canPermission('catalog.read')&&!evaluationRequired(profile)){const data=await localCatalogRequest('/api/catalogo');loaded=data.products;photos=data.photos;}
       else{loaded=[];photos=[];}
     }else{
       throw new UsersApiError('PERMISSIONS_NOT_READY');

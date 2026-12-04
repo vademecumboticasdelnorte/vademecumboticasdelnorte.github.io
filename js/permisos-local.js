@@ -6,7 +6,7 @@ let contextEpoch=0,pendingContext=null,pendingOwner=null;
 const photos=new Map(),pendingPhotos=new Map();
 let observer;
 export const permissionContextFor=userId=>permissionState==='ready'&&context?.user_id===userId?context:null;
-export const permissionSignature=()=>context?JSON.stringify([context.user_id,context.rol,context.revision,context.permissions]):'';
+export const permissionSignature=()=>context?JSON.stringify([context.user_id,context.rol,context.revision,context.permissions,context.evaluations]):'';
 export async function refreshPermissionContext(expectedUserId,{loader,background=false}={}){
   if(pendingContext&&pendingOwner===expectedUserId)return pendingContext;
   const current=++contextEpoch;

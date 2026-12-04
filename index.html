@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="css/usuarios.css">
   <link rel="stylesheet" href="css/integracion-local.css">
   <link rel="stylesheet" href="css/catalogo-gestion.css">
+  <link rel="stylesheet" href="css/evaluaciones.css">
   <script src="js/supabase-config.js" defer></script>
   <script type="module" src="js/app.js"></script>
 </head>
@@ -21,6 +22,8 @@
       <a href="#catalogo" data-nav="catalogo"><span aria-hidden="true">▦</span> Catálogo de productos</a>
       <a href="#administracion" data-nav="administracion" hidden><span aria-hidden="true">⚙</span> Artículos</a>
       <a href="#usuarios" data-nav="usuarios" hidden><span aria-hidden="true">♙</span> Usuarios</a>
+      <a href="#mis-evaluaciones" data-nav="mis-evaluaciones" hidden><span aria-hidden="true">✓</span> Mis evaluaciones</a>
+      <a href="#examenes" data-nav="examenes" hidden><span aria-hidden="true">▤</span> Exámenes</a>
       <a href="#acceso" data-nav="acceso"><span aria-hidden="true">♙</span> Inicio de sesión</a>
     </nav>
     <div class="sidebar-note"><span class="status-dot"></span> Prototipo de demostración<p>Una primera mirada a tu futuro espacio de consulta.</p><small>VERSIÓN VISUAL · 0.1</small></div>
@@ -41,6 +44,9 @@
       </section>
       <section id="ficha" class="view" hidden aria-labelledby="detail-title"></section>
       <section id="usuarios" class="view" hidden aria-labelledby="users-title"></section>
+      <section id="evaluacion" class="view" hidden aria-label="Evaluación diaria"></section>
+      <section id="mis-evaluaciones" class="view" hidden aria-label="Mis evaluaciones"></section>
+      <section id="examenes" class="view" hidden aria-label="Administración de exámenes"></section>
       <section id="administracion" class="view" hidden aria-labelledby="admin-title">
         <p class="eyebrow">GESTIÓN DEL CATÁLOGO</p><h1 id="admin-title">Artículos</h1><p class="subtitle">Gestión de productos y fotografías según tus permisos.</p>
         <div class="panel"><div class="panel-heading"><h2>Productos del catálogo · vista previa</h2><button disabled>+ Nuevo producto</button></div><p class="muted">Los controles son visuales. El guardado, la carga de imágenes y la importación todavía no están disponibles.</p><div class="table-scroll"><table><thead><tr><th>Código</th><th>Producto</th><th>Imagen</th><th>Acciones</th></tr></thead><tbody id="admin-products"></tbody></table></div></div>
